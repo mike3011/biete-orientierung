@@ -34,16 +34,66 @@ if (location.pathname === '/' || location.pathname.endsWith('/index.html')) {
 }
 const form = document.getElementById('kontakt-form');
 if (form) {
+  const api = 'https://kinkerlitzchen.info/kontakt/seiten.php';
+  const sources = ['start', 'sparring', 'fuehrung', 'diagnostik', 'ueber-mich', 'kompass', 'standortbestimmung', 'buchung'];
+  const wanted = new URLSearchParams(location.search).get('quelle');
+  const source = sources.includes(wanted) ? wanted : 'kontakt';
   const button = document.getElementById('f-submit');
   const status = document.getElementById('f-msg');
-  button.disabled = false;
+  const question = document.getElementById('f-frage');
+  const answer = form.elements.aufgabe;
+  const direct = 'Bitte schreib mir direkt an mike@mindmike.de oder ruf unter 0561 / 43027276 an.';
+  let task = null, busy = false, last = '', id = '';
   function message(text, kind) {
     status.textContent = text;
     status.className = 'form-message ' + kind;
   }
+  async function request(query, data) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 18000);
+    try {
+      const response = await fetch(api + query, {
+        method: data ? 'POST' : 'GET', credentials: 'omit', cache: 'no-store', redirect: 'error',
+        referrerPolicy: 'no-referrer', signal: controller.signal,
+        ...(data ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)} : {})
+      });
+      const json = await response.json();
+      if (!response.ok || !json.ok) {
+        const error = new Error('request');
+        if (response.status >= 400 && response.status < 500) error.hint = json.error;
+        throw error;
+      }
+      return json;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function newTask() {
+    task = null;
+    button.disabled = true;
+    answer.value = '';
+    question.textContent = 'lädt …';
+    try {
+      const data = await request('?challenge=1');
+      task = data;
+      question.textContent = data.a + ' + ' + data.b + ' =';
+      button.disabled = false;
+    } catch (error) {
+      question.textContent = 'nicht verfügbar';
+      message(error.hint || 'Das Formular ist gerade nicht verfügbar. ' + direct, 'error');
+    }
+  }
+  async function receipt(ticket) {
+    for (let i = 0; i < 15; i++) {
+      await new Promise(resolve => setTimeout(resolve, i < 5 ? 1400 : 2300));
+      const result = await request('?status=1', {ticket});
+      if (result.state !== 'waiting') return result.state;
+    }
+    return 'waiting';
+  }
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (button.disabled || form.elements._hp.value) return;
+    if (busy || !task || form.elements._hp.value) return;
     ['vorname', 'nachname', 'email', 'nachricht'].forEach(name => {
       form.elements[name].value = form.elements[name].value.trim();
     });
@@ -52,40 +102,46 @@ if (form) {
       form.elements.telefon.setCustomValidity('Bitte gib für den Rückruf eine Telefonnummer an.');
     }
     if (!form.reportValidity()) return;
+    if (Number(answer.value) !== task.a + task.b) {
+      answer.setCustomValidity('Die Summe stimmt noch nicht. Bitte versuche es noch einmal.');
+      answer.reportValidity();
+      return;
+    }
+    const value = name => form.elements[name].value.trim();
+    const data = {
+      source, first: value('vorname'), last: value('nachname'), email: value('email'),
+      phone: value('telefon'), company: value('firma'), callback: form.elements.rueckruf.checked,
+      message: value('nachricht'), privacy: form.elements.dsgvo.checked
+    };
+    const current = JSON.stringify(data);
+    if (last !== current) {
+      id = Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2, '0')).join('');
+      last = current;
+    }
+    busy = true;
     button.disabled = true;
     button.textContent = 'Wird gesendet …';
     form.setAttribute('aria-busy', 'true');
     message('Deine Nachricht wird übermittelt.', '');
-    const value = name => form.elements[name].value.trim();
-    // Same endpoint and field contract as MindMike; base64 is not a secret.
-    const endpoint = atob('aHR0cHM6Ly9ob29rLmludGVncmF0b3IuYm9vc3Quc3BhY2UvZXcyYXJ1NnE5bGY5N2poenNxZnVnZmJieXRsemx0czE=');
-    const payload = {
-      source: 'biete-orientierung',
-      vorname: value('vorname'), nachname: value('nachname'), email: value('email'),
-      telefon: value('telefon'), firma: value('firma'),
-      rueckruf: form.elements.rueckruf.checked ? 'ja' : 'nein', nachricht: value('nachricht'),
-      dsgvo: true, einwilligung_am: new Date().toISOString(), datenschutz_version: '2026-10-13'
-    };
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
     try {
-      const response = await fetch(endpoint, {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload), signal: controller.signal
-      });
-      if (!response.ok) throw new Error('Request rejected');
-      message('Danke! Deine Nachricht wurde übermittelt. Ich melde mich bei dir.', 'success');
+      const {ticket} = await request('', {...data, id, website: '', challenge: task.challenge, answer: Number(answer.value)});
+      message('Wir prüfen, ob deine Nachricht angekommen ist …', '');
+      if (await receipt(ticket) !== 'stored') throw new Error('state');
+      message('Danke! Deine Nachricht ist angekommen. Unsere KI-Assistentin Emma schickt dir gleich eine Eingangsbestätigung per E-Mail. Ich lese deine Nachricht und melde mich persönlich bei dir.', 'success');
       form.reset();
-    } catch {
-      message('Die Übermittlung konnte nicht bestätigt werden. Deine Eingaben bleiben erhalten. Bitte schreib mir direkt an mike@mindmike.de oder ruf unter 0561 / 43027276 an.', 'error');
+      last = '';
+    } catch (error) {
+      message(error.hint || 'Die Übermittlung konnte nicht bestätigt werden. Deine Eingaben bleiben erhalten. ' + direct, 'error');
     } finally {
-      clearTimeout(timer);
-      button.disabled = false;
+      busy = false;
       button.textContent = 'Nachricht senden ↗';
       form.removeAttribute('aria-busy');
       status.focus();
+      await newTask();
     }
   });
+  answer.addEventListener('input', () => answer.setCustomValidity(''));
   form.elements.telefon.addEventListener('input', () => form.elements.telefon.setCustomValidity(''));
   form.elements.rueckruf.addEventListener('change', () => form.elements.telefon.setCustomValidity(''));
+  newTask();
 }
